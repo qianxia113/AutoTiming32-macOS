@@ -57,20 +57,20 @@ jobs:
       - name: 打包
         run: |
           cd dist
-          zip -r -X "../AutoTiming32_macOS_v1.0.0.zip" "自动切换显示器模式.app"
+          zip -r -X "../AutoTiming32_macOS_v1.1.0.zip" "自动切换显示器模式.app"
           cd ..
-          ls -lh AutoTiming32_macOS_v1.0.0.zip
-          echo "SHA256: $(shasum -a 256 AutoTiming32_macOS_v1.0.0.zip | cut -d' ' -f1)"
+          ls -lh AutoTiming32_macOS_v1.1.0.zip
+          echo "SHA256: $(shasum -a 256 AutoTiming32_macOS_v1.1.0.zip | cut -d' ' -f1)"
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: AutoTiming32-macOS-v1.0.0
-          path: AutoTiming32_macOS_v1.0.0.zip
+          name: AutoTiming32-macOS-v1.1.0
+          path: AutoTiming32_macOS_v1.1.0.zip
           retention-days: 90
 
       - name: 创建 Release（打 tag 时）
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: AutoTiming32_macOS_v1.0.0.zip
+          files: AutoTiming32_macOS_v1.1.0.zip

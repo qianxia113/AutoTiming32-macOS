@@ -14,7 +14,7 @@ cd "$(dirname "$0")"
 
 APP_NAME="自动切换显示器模式"
 BUNDLE_ID="com.autotiming32.mac"
-VERSION="1.0.0"
+VERSION="1.1.0"
 OUT_DIR="dist"
 APP_PATH="$OUT_DIR/$APP_NAME.app"
 

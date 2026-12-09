@@ -20,7 +20,7 @@ import Darwin
 //  MARK: - 常量
 // ======================================================================
 
-let kAppTitle = "自动切换显示器模式 · macOS 基础版 v1.0.0"
+let kAppTitle = "自动切换显示器模式 · macOS v1.1.0"
 
 /// CTA-861 VIC 表：(宽, 高, 刷新率, 是否隔行)
 private let kVicTable: [Int: (Int, Int, Double, Bool)] = [
@@ -761,6 +761,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     var btnRestore: NSButton!
     var btnReport: NSButton!
 
+    // 自动循环控件
+    var popInterval: NSPopUpButton!
+    var popStrategy: NSPopUpButton!
+    var btnLoopStart: NSButton!
+    var btnLoopStop: NSButton!
+    var btnSelectAll: NSButton!
+    var btnClearAll: NSButton!
+    var loopLabel: NSTextField!
+
     // 状态
     var displays: [DisplayItem] = []
     var allEdids: [(name: String, vendor: Int, product: Int, data: Data)] = []
@@ -771,6 +780,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     /// 最近一次操作的结果消息（切换/恢复/导出）。由 updateStatus 拼在状态行最前面，
     /// 避免被汇总信息覆盖 —— 之前直接写 statusLabel 会被 updateStatus 冲掉。
     var lastMessage: String = ""
+
+    // MARK: 自动循环状态
+
+    /// 循环定时器。挂在 .common 模式上，拖动窗口 / 缩放时也不会停。
+    var loopTimer: Timer?
+    var loopRunning = false
+    /// 循环开始前的模式，停止时用来恢复
+    var loopOriginal: ModeItem?
+    /// 顺序推进游标
+    var loopCursor = 0
+    /// 已完成的整遍数
+    var loopPass = 0
+    /// 本遍已处理个数
+    var loopDoneInPass = 0
+    /// 累计成功切换次数（只算真正切过去的）
+    var loopSwitched = 0
+    /// 累计失败次数
+    var loopFailed = 0
+    /// 乒乓方向
+    var loopForward = true
+    /// 随机策略下上一次的目标行，用于避免连续重复
+    var loopLastTarget = -1
+    /// 每个时序被成功切换的次数，键 = modeKey
+    var switchCounts: [String: Int] = [:]
+    /// 勾选参与循环的行号
+    var checkedRows: Set<Int> = []
+
+    /// 时序唯一键，用于统计切换次数
+    private func modeKey(_ m: ModeItem) -> String {
+        return "\(m.w)x\(m.h)@\(String(format: "%.2f", m.refresh))"
+    }
 
     // MARK: 生命周期
 
@@ -785,6 +825,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         return true
+    }
+
+    /// 退出前先把循环停掉并恢复原始时序，避免留下一个奇怪的分辨率。
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if loopRunning {
+            stopLoop(restoreOriginal: true, reason: "⏹ 退出前已停止循环")
+        }
+        return .terminateNow
     }
 
     // MARK: 菜单（保证 Cmd+Q 可用）
@@ -862,7 +910,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         cv.addSubview(infoLabel)
 
         // ---- 表格 ----
-        scrollView = NSScrollView(frame: NSRect(x: 16, y: 96, width: W - 32, height: H - 156))
+        scrollView = NSScrollView(frame: NSRect(x: 16, y: 132, width: W - 32, height: H - 192))
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
@@ -879,30 +927,103 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         tableView.target = self
         tableView.doubleAction = #selector(onDoubleClickRow)
 
+        let cchk = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("check"))
+        cchk.title = "选"
+        cchk.width = 34
+        cchk.minWidth = 34
+        cchk.maxWidth = 34
+        tableView.addTableColumn(cchk)
+
         let c0 = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("timing"))
         c0.title = "时序（分辨率×刷新率）"
-        c0.width = 260
+        c0.width = 208
         c0.minWidth = 180
         tableView.addTableColumn(c0)
 
         let c1 = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("source"))
         c1.title = "EDID来源"
-        c1.width = 90
+        c1.width = 82
         c1.minWidth = 70
         tableView.addTableColumn(c1)
 
+        let c1b = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("count"))
+        c1b.title = "切换"
+        c1b.width = 52
+        c1b.minWidth = 44
+        tableView.addTableColumn(c1b)
+
         let c2 = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("note"))
         c2.title = "备注"
-        c2.width = 340
+        c2.width = 316
         c2.minWidth = 160
         tableView.addTableColumn(c2)
 
         scrollView.documentView = tableView
         cv.addSubview(scrollView)
 
+        // ---- 自动循环行 ----
+        let lblLoop = NSTextField(labelWithString: "循环:")
+        lblLoop.frame = NSRect(x: 16, y: 100, width: 40, height: 20)
+        lblLoop.autoresizingMask = [.maxYMargin]
+        cv.addSubview(lblLoop)
+
+        popInterval = NSPopUpButton(frame: NSRect(x: 58, y: 96, width: 82, height: 26), pullsDown: false)
+        popInterval.target = self
+        popInterval.action = #selector(onLoopParamChanged)
+        popInterval.autoresizingMask = [.maxYMargin]
+        for sec in [3, 5, 7, 10, 15, 20, 30] {
+            popInterval.addItem(withTitle: "\(sec) 秒")
+        }
+        popInterval.selectItem(at: 2)   // 默认 7 秒，与 Windows 版一致
+        cv.addSubview(popInterval)
+
+        popStrategy = NSPopUpButton(frame: NSRect(x: 146, y: 96, width: 96, height: 26), pullsDown: false)
+        popStrategy.target = self
+        popStrategy.action = #selector(onLoopParamChanged)
+        popStrategy.autoresizingMask = [.maxYMargin]
+        for t in ["顺序", "随机", "乒乓"] {
+            popStrategy.addItem(withTitle: t)
+        }
+        popStrategy.selectItem(at: 0)
+        cv.addSubview(popStrategy)
+
+        btnLoopStart = NSButton(title: "开始循环", target: self, action: #selector(onLoopStart))
+        btnLoopStart.frame = NSRect(x: 250, y: 95, width: 100, height: 28)
+        btnLoopStart.bezelStyle = .rounded
+        btnLoopStart.autoresizingMask = [.maxYMargin]
+        cv.addSubview(btnLoopStart)
+
+        btnLoopStop = NSButton(title: "停止并恢复", target: self, action: #selector(onLoopStop))
+        btnLoopStop.frame = NSRect(x: 356, y: 95, width: 110, height: 28)
+        btnLoopStop.bezelStyle = .rounded
+        btnLoopStop.isEnabled = false
+        btnLoopStop.autoresizingMask = [.maxYMargin]
+        cv.addSubview(btnLoopStop)
+
+        btnSelectAll = NSButton(title: "全选", target: self, action: #selector(onSelectAll))
+        btnSelectAll.frame = NSRect(x: 472, y: 95, width: 56, height: 28)
+        btnSelectAll.bezelStyle = .rounded
+        btnSelectAll.autoresizingMask = [.maxYMargin]
+        cv.addSubview(btnSelectAll)
+
+        btnClearAll = NSButton(title: "清空", target: self, action: #selector(onClearAll))
+        btnClearAll.frame = NSRect(x: 532, y: 95, width: 56, height: 28)
+        btnClearAll.bezelStyle = .rounded
+        btnClearAll.autoresizingMask = [.maxYMargin]
+        cv.addSubview(btnClearAll)
+
+        loopLabel = NSTextField(labelWithString: "未开始")
+        loopLabel.frame = NSRect(x: 594, y: 100, width: 150, height: 20)
+        loopLabel.font = NSFont.systemFont(ofSize: 11)
+        loopLabel.textColor = .secondaryLabelColor
+        loopLabel.lineBreakMode = .byTruncatingTail
+        loopLabel.alignment = .right
+        loopLabel.autoresizingMask = [.maxYMargin, .minXMargin]
+        cv.addSubview(loopLabel)
+
         // ---- 状态行 ----
         statusLabel = NSTextField(labelWithString: "")
-        statusLabel.frame = NSRect(x: 16, y: 62, width: W - 32, height: 18)
+        statusLabel.frame = NSRect(x: 16, y: 66, width: W - 32, height: 18)
         statusLabel.font = NSFont.systemFont(ofSize: 11)
         statusLabel.textColor = .labelColor
         statusLabel.lineBreakMode = .byTruncatingMiddle
@@ -929,7 +1050,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         btnReport.autoresizingMask = [.maxYMargin]
         cv.addSubview(btnReport)
 
-        let hint = NSTextField(labelWithString: "双击某行 = 切到该时序")
+        // ESC = 停止循环（与 Windows 版一致）。
+        // 用 local monitor 而不是重写 keyDown —— 表格/按钮抢焦点时也能收到。
+        _ = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
+            guard let self = self else { return ev }
+            if ev.keyCode == 53 {   // 53 = Escape
+                if self.loopRunning {
+                    self.onLoopStop()
+                    return nil       // 吞掉，不发出提示音
+                }
+            }
+            return ev
+        }
+
+        let hint = NSTextField(labelWithString: "双击某行 = 切到该时序 · ESC = 停止循环")
         hint.frame = NSRect(x: 382, y: 24, width: 360, height: 18)
         hint.font = NSFont.systemFont(ofSize: 11)
         hint.textColor = .tertiaryLabelColor
@@ -963,6 +1097,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
     private func loadSelectedDisplay(captureOriginal: Bool) {
         guard let d = selectedDisplay() else { return }
+
+        // 换显示器 / 重新读取后，行号全部失效，勾选必须清空，
+        // 否则 checkedRows 里残留的旧下标会指到别的时序上。
+        checkedRows.removeAll()
+        switchCounts.removeAll()
 
         // EDID
         if let data = DisplayManager.edidFor(display: d, index: displayPopup.indexOfSelectedItem, all: allEdids) {
@@ -1017,8 +1156,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     }
 
     private func updateButtons() {
-        btnSwitch.isEnabled = tableView.selectedRow >= 0
-        btnRestore.isEnabled = (originalMode != nil)
+        if loopRunning {
+            btnSwitch.isEnabled = false
+            btnRestore.isEnabled = false
+            btnLoopStart.isEnabled = false
+            btnLoopStop.isEnabled = true
+            btnSelectAll.isEnabled = false
+            btnClearAll.isEnabled = false
+        } else {
+            btnSwitch.isEnabled = tableView.selectedRow >= 0
+            btnRestore.isEnabled = (originalMode != nil)
+            btnLoopStart.isEnabled = true
+            btnLoopStop.isEnabled = false
+            btnSelectAll.isEnabled = true
+            btnClearAll.isEnabled = true
+        }
         btnReport.isEnabled = true
     }
 
@@ -1049,11 +1201,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
     private func applyMode(at row: Int) {
         guard let d = selectedDisplay() else { return }
+        guard !loopRunning else {
+            lastMessage = "⚠ 循环进行中，请先停止循环再手动切换"
+            updateStatus()
+            return
+        }
         let item = modes[row]
         let result = DisplayManager.apply(item, to: d.displayID)
         switch result {
         case .ok:
             currentModeItem = DisplayManager.currentMode(for: d.displayID)
+            switchCounts[modeKey(item), default: 0] += 1
             lastMessage = String(format: "✓ 已切换到 %d×%d @ %.0fHz", item.w, item.h, item.refresh)
         case .notApplied:
             currentModeItem = DisplayManager.currentMode(for: d.displayID)
@@ -1104,6 +1262,248 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         }
     }
 
+    // MARK: 自动循环
+
+    private var intervalSeconds: Double {
+        let t = popInterval.titleOfSelectedItem ?? "7 秒"
+        let n = t.replacingOccurrences(of: " 秒", with: "")
+        return max(1.0, Double(n) ?? 7.0)
+    }
+
+    /// 0=顺序 1=随机 2=乒乓
+    private var strategyIndex: Int {
+        return max(0, popStrategy.indexOfSelectedItem)
+    }
+
+    @objc private func onLoopParamChanged() {
+        if loopRunning {
+            // 循环中改间隔 / 策略：重建定时器，立即生效
+            scheduleLoopTimer()
+        }
+    }
+
+    @objc private func onLoopStart() {
+        guard !loopRunning else { return }
+        guard selectedDisplay() != nil else {
+            lastMessage = "✗ 没有可用的显示器"
+            updateStatus()
+            return
+        }
+        let checked = checkedModes()
+        guard !checked.isEmpty else {
+            lastMessage = "✗ 请先勾选要循环的时序（每行左侧的「选」列）"
+            updateStatus()
+            return
+        }
+
+        loopRunning = true
+        loopOriginal = currentModeItem
+        loopCursor = 0
+        loopPass = 0
+        loopDoneInPass = 0
+        loopSwitched = 0
+        loopFailed = 0
+        loopForward = true
+        loopLastTarget = -1
+        // 注意：这里不清空 switchCounts —— 「切换」列是本次会话的累计次数，
+        // 只在换显示器 / 重新读取 EDID 时归零（见 loadSelectedDisplay）。
+
+        btnLoopStart.isEnabled = false
+        btnLoopStop.isEnabled = true
+        btnSwitch.isEnabled = false
+        btnRestore.isEnabled = false
+        displayPopup.isEnabled = false
+        refreshButton.isEnabled = false
+        popInterval.isEnabled = false
+        popStrategy.isEnabled = false
+        btnSelectAll.isEnabled = false
+        btnClearAll.isEnabled = false
+        // 注意：不禁用 tableView 本身 —— 循环中要能看清列表和高亮进度，
+        // 只靠复选框 isEnabled = false 与 applyMode 里的 loopRunning 拦截。
+
+        lastMessage = "▶ 开始循环（\(checked.count) 个时序 · 间隔 \(Int(intervalSeconds)) 秒）"
+        updateStatus()
+        updateLoopLabel()
+
+        // 立刻走第一步，不用等一个间隔
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.loopTick()
+        }
+    }
+
+    @objc private func onLoopStop() {
+        stopLoop(restoreOriginal: true, reason: "⏹ 已停止循环")
+    }
+
+    /// 停止循环。restoreOriginal = true 时切回循环开始前的模式。
+    private func stopLoop(restoreOriginal: Bool, reason: String) {
+        guard loopRunning else { return }
+        loopRunning = false
+        loopTimer?.invalidate()
+        loopTimer = nil
+
+        btnLoopStart.isEnabled = true
+        btnLoopStop.isEnabled = false
+        displayPopup.isEnabled = true
+        refreshButton.isEnabled = true
+        popInterval.isEnabled = true
+        popStrategy.isEnabled = true
+        btnSelectAll.isEnabled = true
+        btnClearAll.isEnabled = true
+
+        var msg = reason
+        if restoreOriginal, let d = selectedDisplay(), let o = loopOriginal {
+            let r = DisplayManager.apply(o, to: d.displayID)
+            currentModeItem = DisplayManager.currentMode(for: d.displayID)
+            switch r {
+            case .ok:
+                msg += String(format: "，已恢复到 %d×%d @ %.0fHz", o.w, o.h, o.refresh)
+            case .notApplied:
+                msg += "，恢复请求已发出但回读不一致"
+            case .failed(let e):
+                msg += "，恢复失败（CGError = \(e.rawValue)）"
+            }
+            ensureWindowVisible()
+        }
+        loopOriginal = nil
+        lastMessage = msg
+        tableView.reloadData()
+        updateStatus()
+        updateButtons()
+        updateLoopLabel()
+    }
+
+    private func scheduleLoopTimer() {
+        loopTimer?.invalidate()
+        let t = Timer(timeInterval: intervalSeconds, repeats: true) { [weak self] _ in
+            self?.loopTick()
+        }
+        // .common 模式：拖动窗口 / 打开菜单时定时器不会停
+        RunLoop.main.add(t, forMode: .common)
+        loopTimer = t
+    }
+
+    /// 勾选的时序下标（升序）。没勾选时返回空。
+    private func checkedModes() -> [Int] {
+        return checkedRows.sorted().filter { $0 >= 0 && $0 < modes.count }
+    }
+
+    /// 走一步
+    private func loopTick() {
+        guard loopRunning else { return }
+        guard let d = selectedDisplay() else {
+            stopLoop(restoreOriginal: false, reason: "✗ 显示器已断开，循环终止")
+            return
+        }
+        let pool = checkedModes()
+        guard !pool.isEmpty else {
+            stopLoop(restoreOriginal: true, reason: "✗ 没有可循环的时序，循环终止")
+            return
+        }
+
+        // 选目标
+        var target: Int
+        switch strategyIndex {
+        case 1:
+            // 随机：避免连续两次切到同一个
+            if pool.count == 1 {
+                target = pool[0]
+            } else {
+                var pick = pool[Int.random(in: 0..<pool.count)]
+                var guardCount = 0
+                while pick == loopLastTarget && guardCount < 12 {
+                    pick = pool[Int.random(in: 0..<pool.count)]
+                    guardCount += 1
+                }
+                target = pick
+            }
+        case 2:
+            // 乒乓：走到头就折返
+            if loopCursor >= pool.count || loopCursor < 0 {
+                loopCursor = 0
+                loopForward = true
+            }
+            target = pool[loopCursor]
+            if loopForward {
+                loopCursor += 1
+                if loopCursor >= pool.count {
+                    loopCursor = pool.count - 1
+                    loopForward = false
+                }
+            } else {
+                loopCursor -= 1
+                if loopCursor < 0 {
+                    loopCursor = 0
+                    loopForward = true
+                }
+            }
+        default:
+            // 顺序
+            if loopCursor >= pool.count { loopCursor = 0 }
+            target = pool[loopCursor]
+            loopCursor += 1
+        }
+
+        // 执行切换
+        let item = modes[target]
+        let key = modeKey(item)
+        loopLastTarget = target
+        let isSame = currentModeItem.map {
+            $0.w == item.w && $0.h == item.h && abs($0.refresh - item.refresh) < 1.5
+        } ?? false
+
+        if isSame {
+            // 已经是这个模式，不算一次真切换（与 Windows 版一致）
+            loopDoneInPass += 1
+        } else {
+            let r = DisplayManager.apply(item, to: d.displayID)
+            currentModeItem = DisplayManager.currentMode(for: d.displayID)
+            switch r {
+            case .ok:
+                loopSwitched += 1
+                switchCounts[key, default: 0] += 1
+                lastMessage = String(format: "▶ 已切到 %d×%d @ %.0fHz", item.w, item.h, item.refresh)
+            case .notApplied:
+                loopFailed += 1
+                lastMessage = String(format: "⚠ %d×%d @ %.0fHz 未生效", item.w, item.h, item.refresh)
+            case .failed(let e):
+                loopFailed += 1
+                lastMessage = String(format: "✗ %d×%d @ %.0fHz 失败（CGError = %d）",
+                                     item.w, item.h, item.refresh, e.rawValue)
+            }
+            loopDoneInPass += 1
+        }
+
+        // 一遍走完 → 记一圈
+        if loopDoneInPass >= pool.count {
+            loopDoneInPass = 0
+            loopPass += 1
+            loopCursor = 0
+            loopForward = true
+        }
+
+        ensureWindowVisible()
+        tableView.reloadData()
+        updateStatus()
+        updateLoopLabel()
+
+        // 第一次触发时挂上重复定时器
+        if loopTimer == nil { scheduleLoopTimer() }
+    }
+
+    private func updateLoopLabel() {
+        guard loopRunning else {
+            if loopSwitched > 0 || loopFailed > 0 {
+                loopLabel.stringValue = "已完成 \(loopPass) 轮 · 切换 \(loopSwitched) 次 · 失败 \(loopFailed) 次"
+            } else {
+                loopLabel.stringValue = "未开始"
+            }
+            return
+        }
+        let total = checkedModes().count
+        loopLabel.stringValue = "第 \(loopPass + 1) 轮 · \(loopDoneInPass)/\(total) · 切换 \(loopSwitched) 次 · 失败 \(loopFailed) 次"
+    }
+
     // MARK: 导出报告
 
     @objc private func onExportReport() {
@@ -1126,7 +1526,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
     private func buildReport() -> String {
         var s = ""
-        s += "自动切换显示器模式 · macOS 基础版 v1.0.0  ·  EDID 报告\n"
+        s += "自动切换显示器模式 · macOS v1.1.0  ·  EDID 报告\n"
         s += "生成时间: \(Date())\n"
         s += String(repeating: "=", count: 66) + "\n\n"
 
@@ -1219,6 +1619,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
                 return "未声明"
             }
             return "—"
+        case "count":
+            let n = switchCounts[modeKey(m)] ?? 0
+            return n > 0 ? "\(n)" : "—"
         case "note":
             var parts: [String] = []
             if m.isHiDPI { parts.append("HiDPI \(m.logicalW)×\(m.logicalH)") }
@@ -1231,6 +1634,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard let col = tableColumn else { return nil }
+
+        // 勾选列：用真实的 NSButton 复选框
+        if col.identifier.rawValue == "check" {
+            let ident = NSUserInterfaceItemIdentifier("cell_check")
+            let cell: NSTableCellView
+            if let reused = tableView.makeView(withIdentifier: ident, owner: self) as? NSTableCellView {
+                cell = reused
+            } else {
+                cell = NSTableCellView()
+                cell.identifier = ident
+                let btn = NSButton(checkboxWithTitle: "", target: self, action: #selector(onToggleCheck(_:)))
+                btn.translatesAutoresizingMaskIntoConstraints = false
+                btn.setButtonType(.switch)
+                cell.addSubview(btn)
+                cell.imageView = nil
+                NSLayoutConstraint.activate([
+                    btn.centerXAnchor.constraint(equalTo: cell.centerXAnchor),
+                    btn.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
+                ])
+                cell.textField = nil
+                // 把 btn 存进 cell 的 identifier 之外的路径不方便，用 tag 标记行
+                btn.tag = row
+            }
+            if let btn = cell.subviews.compactMap({ $0 as? NSButton }).first {
+                btn.tag = row
+                btn.state = checkedRows.contains(row) ? .on : .off
+                btn.isEnabled = !loopRunning
+            }
+            return cell
+        }
+
         let ident = NSUserInterfaceItemIdentifier("cell_" + col.identifier.rawValue)
 
         let cell: NSTableCellView
@@ -1253,6 +1687,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         }
         cell.textField?.stringValue = textFor(column: col.identifier.rawValue, row: row)
         return cell
+    }
+
+    /// 勾选框点击
+    @objc private func onToggleCheck(_ sender: NSButton) {
+        let row = sender.tag
+        guard row >= 0 && row < modes.count else { return }
+        if sender.state == .on {
+            checkedRows.insert(row)
+        } else {
+            checkedRows.remove(row)
+        }
+        updateLoopLabel()
+    }
+
+    @objc private func onSelectAll() {
+        checkedRows = Set(0..<modes.count)
+        tableView.reloadData()
+        updateLoopLabel()
+    }
+
+    @objc private func onClearAll() {
+        checkedRows.removeAll()
+        tableView.reloadData()
+        updateLoopLabel()
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
