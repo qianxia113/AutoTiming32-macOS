@@ -8,7 +8,7 @@ on:
 jobs:
   build:
     name: 编译 macOS .app（通用二进制）
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 20
 
     steps:
