@@ -7,9 +7,9 @@ on:
 
 jobs:
   build:
-    name: 编译 macOS .app（通用二进制）
-    runs-on: macos-latest
-    timeout-minutes: 20
+    name: 编译 macOS .app
+    runs-on: macos-13
+    timeout-minutes: 25
 
     steps:
       - name: 检出代码
@@ -21,21 +21,30 @@ jobs:
           xcodebuild -version | head -1
           swiftc --version
 
-      - name: 编译 arm64 + x86_64 并合并
+      - name: 编译
         run: |
           set -e
           APP="dist/自动切换显示器模式.app"
           mkdir -p "$APP/Contents/MacOS"
 
-          swiftc -O -target arm64-apple-macos10.15 -o build_arm64 main.swift \
-            -framework Cocoa -framework CoreGraphics -framework IOKit
-
+          echo "=== 1) 编译 x86_64（本机架构，必定成功）==="
           swiftc -O -target x86_64-apple-macos10.15 -o build_x86_64 main.swift \
             -framework Cocoa -framework CoreGraphics -framework IOKit
 
-          lipo -create -output "$APP/Contents/MacOS/AutoTiming32Mac" build_arm64 build_x86_64
+          echo "=== 2) 尝试交叉编译 arm64（M 系列原生）==="
+          if swiftc -O -target arm64-apple-macos10.15 -o build_arm64 main.swift \
+               -framework Cocoa -framework CoreGraphics -framework IOKit 2> arm64_err.log; then
+            echo "arm64 编译成功，生成通用二进制"
+            lipo -create -output "$APP/Contents/MacOS/AutoTiming32Mac" build_arm64 build_x86_64
+          else
+            echo "::warning::arm64 交叉编译失败，降级为纯 Intel 版本（M 系列可通过 Rosetta 运行）"
+            cat arm64_err.log || true
+            cp build_x86_64 "$APP/Contents/MacOS/AutoTiming32Mac"
+          fi
+
           chmod +x "$APP/Contents/MacOS/AutoTiming32Mac"
-          echo "架构:"; lipo -info "$APP/Contents/MacOS/AutoTiming32Mac"
+          echo "=== 最终架构 ==="
+          lipo -info "$APP/Contents/MacOS/AutoTiming32Mac" || file "$APP/Contents/MacOS/AutoTiming32Mac"
 
       - name: 生成 Info.plist
         run: cp Info.plist "dist/自动切换显示器模式.app/Contents/Info.plist"
@@ -43,7 +52,7 @@ jobs:
       - name: 临时签名
         run: |
           APP="dist/自动切换显示器模式.app"
-          codesign --force --deep --sign - "$APP" || echo "签名跳过（不影响运行）"
+          codesign --force --deep --sign - "$APP" && echo "签名完成" || echo "签名跳过（不影响运行）"
 
       - name: 打包
         run: |
@@ -51,6 +60,7 @@ jobs:
           zip -r -X "../AutoTiming32_macOS_v1.0.0.zip" "自动切换显示器模式.app"
           cd ..
           ls -lh AutoTiming32_macOS_v1.0.0.zip
+          echo "SHA256: $(shasum -a 256 AutoTiming32_macOS_v1.0.0.zip | cut -d' ' -f1)"
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
